@@ -58,6 +58,7 @@ import os
 import re
 import struct
 import sys
+import threading
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Literal, Optional
@@ -338,6 +339,13 @@ DEFAULT_AQ1_VOICE_ID = "f1"
 # AquesTalk の音声記号列に漢字が残ると code=105 になる。
 KANJI_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 
+# AqKanji2Koeに渡す前の読み替え表。"." は「テン」と読まれるため、
+# ドメイン末尾などはカタカナに置き換える（大文字小文字を区別しない）。
+DOMAIN_READINGS: list[tuple[re.Pattern[str], str]] = [
+    # \b は仮名も単語文字とみなすため、ASCII英数でのみ否定先読みする
+    (re.compile(r"\.com(?![A-Za-z0-9])", re.IGNORECASE), "ドットコム"),
+]
+
 
 class MeCabConverter:
     """MeCab+NEologdによる漢字→読み仮名変換（オプション）."""
@@ -426,6 +434,9 @@ class Engine:
         self.kanji_lib = None
         self.kanji_handle = None
         self.load_error: str | None = None
+        # ThreadingHTTPServer accepts requests concurrently, but the native
+        # speech and dictionary libraries share process-wide handles/state.
+        self._synth_lock = threading.Lock()
 
         # --- MeCab+NEologd 初期化（オプション） ---
         self.mecab = MeCabConverter(args.mecab_dic or os.environ.get("AQ_MECAB_DIC", ""))
@@ -749,6 +760,18 @@ class Engine:
         voice: str | dict | None = None,
         engine: str | None = None,
     ) -> bytes:
+        # Serialize conversion, synthesis, and native buffer release as one
+        # operation so concurrent HTTP requests cannot race inside the C APIs.
+        with self._synth_lock:
+            return self._synth_locked(text, speed, voice, engine)
+
+    def _synth_locked(
+        self,
+        text: str,
+        speed: int,
+        voice: str | dict | None = None,
+        engine: str | None = None,
+    ) -> bytes:
         use_engine = normalize_engine(engine, self.engine_type)
         # 実測で Aq1 も 50-300 が有効。両方 50-300 に丸める。
         speed = max(50, min(300, int(speed or 100)))
@@ -876,6 +899,9 @@ class Engine:
 
     def to_koe(self, text: str) -> str:
         """漢字混じり文を音声記号列へ変換する。かな文はそのまま返す."""
+        # 0. 英字ドメイン末尾の読み替え（AqKanji2Koeは "." を「テン」と読むため）
+        for pat, reading in DOMAIN_READINGS:
+            text = pat.sub(reading, text)
         # 1. MeCab+NEologdで先に読み変換を試みる（新語・固有名詞・日付表現に強い）
         if self.mecab.enabled:
             text = self.mecab.to_kana(text)
